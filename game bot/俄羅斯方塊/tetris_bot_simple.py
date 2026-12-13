@@ -23,11 +23,11 @@ NEXT_TOP_LEFT = (378, 291)
 NEXT_BOTTOM_RIGHT = (411, 325)
 
 ROWS, COLS = 20, 10
-START_DELAY = 4            # 切回遊戲的時間；請在 Level 1 開始新遊戲後執行 --play
+START_DELAY = 5            # 切回遊戲的時間；請在 Level 1 開始新遊戲後執行 --play
 SETTLE_DELAY = 0.45        # 等硬降/消行動畫
 RETRY_DELAY = 0.25         # 盤面不一致時，隔多久再拍一次
 RETRY_COUNT = 8            # 最多重新拍幾次（不含第一次）
-KEY_DELAY = 0.07
+KEY_DELAY = 0.07           # 不宜太短，避免瀏覽器漏收方向/旋轉按鍵
 EMPTY_MAX_SUM = 150        # 黑色是 (0, 0, 0)；容許截圖有少量雜訊
 COLOR_DISTANCE = 40
 MIN_COLOR_PIXELS = 10
