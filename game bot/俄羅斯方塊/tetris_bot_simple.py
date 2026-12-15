@@ -11,27 +11,37 @@ import time
 from dataclasses import dataclass
 
 import pyautogui
+from PIL import Image
 
+# PyAutoGUI 預設每次呼叫後會額外暫停 0.1 秒；保留短暫間隔讓瀏覽器穩定接收輸入。
+# 保留 FAILSAFE，滑鼠移到螢幕左上角仍可緊急停止。
+pyautogui.PAUSE = 0.02
 
-# 依照目前 Chrome 視窗位於螢幕左側的畫面設定。
+# 依照完整桌面截圖的實際格線：盤面約 10 格寬，NEXT 取最上方預覽方塊。
 # 左上、右上要點在盤面內側的左右邊界，不要點第一格/最後一格的中心。
 # 移動或縮放遊戲視窗後，請重新用 capture_coordinates.py 校正。
-BOARD_TOP_LEFT = (164, 252)
-BOARD_TOP_RIGHT = (364, 252)
+BOARD_TOP_LEFT = (250, 258)
+BOARD_TOP_RIGHT = (545, 258)
 # 框住 NEXT 最上面一塊的預覽區。
-NEXT_TOP_LEFT = (378, 291)
-NEXT_BOTTOM_RIGHT = (411, 325)
+NEXT_TOP_LEFT = (566, 311)
+NEXT_BOTTOM_RIGHT = (620, 358)
 
 ROWS, COLS = 20, 10
 START_DELAY = 5            # 切回遊戲的時間；請在 Level 1 開始新遊戲後執行 --play
-SETTLE_DELAY = 0.45        # 等硬降/消行動畫
-RETRY_DELAY = 0.25         # 盤面不一致時，隔多久再拍一次
+SETTLE_DELAY = 0.43        # 等硬降/消行動畫
+RETRY_DELAY = 0.23         # 盤面不一致時，隔多久再拍一次
 RETRY_COUNT = 8            # 最多重新拍幾次（不含第一次）
-KEY_DELAY = 0.07           # 不宜太短，避免瀏覽器漏收方向/旋轉按鍵
-EMPTY_MAX_SUM = 150        # 黑色是 (0, 0, 0)；容許截圖有少量雜訊
+KEY_DELAY = 0.06           # 按鍵間隔；過短可能漏收並使試算盤面與遊戲不同步
+ROTATE_SETTLE_DELAY = 0.06 # 旋轉後等遊戲更新，再送水平移動
+INPUT_SETTLE_DELAY = 0.06  # 移動後留少量時間讓遊戲更新，再讀回位置確認
+MIN_COLOR_CHANNEL = 65     # 有色方塊即使偏暗，至少一個 RGB 色頻仍會高於此值
+MIN_COLOR_SPREAD = 35      # 排除灰色格線與黑色背景
 COLOR_DISTANCE = 40
 MIN_COLOR_PIXELS = 10
 TOP_ROWS_TO_IGNORE = 4     # 畫面上正在下落的新方塊，不算已落地方塊
+PREVIEW_COUNT = 3           # NEXT 區通常可見的預覽塊數
+NEXT_PREVIEW_SPACING_CELLS = 2.2
+SEARCH_BEAM_WIDTH = 48      # 限制多步搜尋的候選盤面，避免搜尋時間暴增
 START_LEVEL = 1
 LINES_PER_LEVEL = 10
 
@@ -110,11 +120,32 @@ def cell_size():
     return (BOARD_TOP_RIGHT[0] - BOARD_TOP_LEFT[0]) / COLS
 
 
+def grab_game_screen():
+    """只截取盤面與 NEXT 的合併範圍，並貼回全螢幕座標供既有讀取函式使用。"""
+    size = cell_size()
+    board_bottom = round(BOARD_TOP_LEFT[1] + size * ROWS)
+    screen_width, screen_height = pyautogui.size()
+
+    # 多留 5 像素邊界，並限制在螢幕範圍內，避免負數或越界座標。
+    left = max(0, min(BOARD_TOP_LEFT[0], NEXT_TOP_LEFT[0]) - 5)
+    top = max(0, min(BOARD_TOP_LEFT[1], NEXT_TOP_LEFT[1]) - 5)
+    right = min(screen_width, max(BOARD_TOP_RIGHT[0], NEXT_BOTTOM_RIGHT[0]) + 5)
+    bottom = min(screen_height, max(board_bottom, NEXT_BOTTOM_RIGHT[1]) + 5)
+    if right <= left or bottom <= top:
+        raise ValueError("盤面與 NEXT 座標超出螢幕範圍，無法截圖。")
+
+    region = pyautogui.screenshot(region=(left, top, right - left, bottom - top))
+    full_screen = Image.new("RGB", (screen_width, screen_height))
+    full_screen.paste(region, (left, top))
+    return full_screen
+
+
 def read_board(image):
     """以格子中央的多點多數決判斷佔格，降低格線/縮放造成的漏讀。"""
     board = []
     size = cell_size()
     offset = max(1, round(size * 0.18))
+    pixels = image.load()
     for row in range(ROWS):
         line = []
         for col in range(COLS):
@@ -125,20 +156,21 @@ def read_board(image):
             )
             filled = 0
             for point in points:
-                rgb = image.getpixel(point)[:3]
-                if sum(rgb) > EMPTY_MAX_SUM:
+                rgb = pixels[point][:3]
+                if (max(rgb) >= MIN_COLOR_CHANNEL
+                        and max(rgb) - min(rgb) >= MIN_COLOR_SPREAD):
                     filled += 1
             line.append(1 if filled >= 3 else 0)
         board.append(line)
     return board
 
 
-def read_next(image):
-    """掃描 NEXT 第一塊的矩形，票數最多的顏色代表方塊種類。"""
+def _read_next_region(pixels, top, bottom):
+    """讀取單一 NEXT 預覽框，回傳辨識方塊與各顏色票數。"""
     votes = {name: 0 for name in COLORS}
-    for y in range(NEXT_TOP_LEFT[1], NEXT_BOTTOM_RIGHT[1], 2):
+    for y in range(top, bottom, 2):
         for x in range(NEXT_TOP_LEFT[0], NEXT_BOTTOM_RIGHT[0], 2):
-            rgb = image.getpixel((x, y))[:3]
+            rgb = pixels[x, y][:3]
             for name, color in COLORS.items():
                 distance = sum((rgb[i] - color[i]) ** 2 for i in range(3))
                 if distance <= COLOR_DISTANCE ** 2:
@@ -146,6 +178,32 @@ def read_next(image):
                     break
     winner = max(votes, key=votes.get)
     return (winner if votes[winner] >= MIN_COLOR_PIXELS else None), votes
+
+
+def read_next_pieces(image, count=PREVIEW_COUNT):
+    """依 NEXT 預覽的垂直間距讀取多塊；遇到無法辨識的格子就停止。"""
+    pixels = image.load()
+    step = max(1, round(cell_size() * NEXT_PREVIEW_SPACING_CELLS))
+    pieces = []
+    all_votes = []
+    for index in range(count):
+        top = NEXT_TOP_LEFT[1] + index * step
+        bottom = NEXT_BOTTOM_RIGHT[1] + index * step
+        if bottom > image.height:
+            break
+        piece, votes = _read_next_region(pixels, top, bottom)
+        all_votes.append(votes)
+        if piece is None:
+            break
+        pieces.append(piece)
+    return pieces, all_votes
+
+
+def read_next(image):
+    """相容舊呼叫方式，只回傳 NEXT 第一塊。"""
+    pieces, all_votes = read_next_pieces(image, count=1)
+    votes = all_votes[0] if all_votes else {name: 0 for name in COLORS}
+    return (pieces[0] if pieces else None), votes
 
 
 def rotate(shape):
@@ -242,10 +300,10 @@ def detect_initial_piece(board):
     return None
 
 
-def detect_falling_piece(board):
-    """在含有已落地方塊的盤面中，找出上方目前正在下落的四格方塊。"""
+def detect_falling_piece(board, expected_piece=None):
+    """找出目前下落的四格方塊；可指定種類，避免誤認盤面上的舊方塊。"""
     cells = {(r, c) for r in range(ROWS) for c in range(COLS) if board[r][c]}
-    components = []
+    candidates = []
     while cells:
         start = next(iter(cells))
         component = {start}
@@ -258,26 +316,31 @@ def detect_falling_piece(board):
                     cells.remove(neighbor)
                     component.add(neighbor)
                     stack.append(neighbor)
-        if len(component) == 4 and min(r for r, _ in component) < TOP_ROWS_TO_IGNORE + 5:
-            components.append(component)
+        if len(component) != 4:
+            continue
 
-    if not components:
+        top = min(r for r, _ in component)
+        left = min(c for _, c in component)
+        normalized = sorted((r - top, c - left) for r, c in component)
+        for name, shape in SHAPES.items():
+            if expected_piece is not None and name != expected_piece:
+                continue
+            for turns, orientation in enumerate(rotations(shape)):
+                expected = sorted(
+                    (r, c)
+                    for r, line in enumerate(orientation)
+                    for c, value in enumerate(line)
+                    if value
+                )
+                if normalized == expected:
+                    candidates.append((top, name, turns, left, component))
+
+    if not candidates:
         return None
-    component = min(components, key=lambda group: min(r for r, _ in group))
-    top = min(r for r, _ in component)
-    left = min(c for _, c in component)
-    normalized = sorted((r - top, c - left) for r, c in component)
-    for name, shape in SHAPES.items():
-        for turns, orientation in enumerate(rotations(shape)):
-            expected = sorted(
-                (r, c)
-                for r, line in enumerate(orientation)
-                for c, value in enumerate(line)
-                if value
-            )
-            if normalized == expected:
-                return name, turns, top, left, component
-    return None
+
+    # 下落中的方塊由上方進入；同種類候選中取最靠上的連通塊。
+    top, name, turns, left, component = min(candidates, key=lambda item: item[0])
+    return name, turns, top, left, component
 
 
 def remove_piece(board, cells):
@@ -440,42 +503,60 @@ def list_moves(board, piece, combo, b2b, level, start_col_override=None):
 
 def choose_move(
     board, piece, next_piece=None, combo=0, b2b=False, level=1,
-    start_col_override=None,
+    start_col_override=None, future_pieces=None, lines_into_level=0,
 ):
-    """用當前方塊 + 已知 NEXT 做兩步搜尋，最大化預期分數並避免危險堆疊。"""
-    candidates = list_moves(
-        board, piece, combo, b2b, level, start_col_override
-    )
-    best = None
-    for move in candidates:
-        if next_piece is None:
-            objective = move.points + evaluate_board(move.board)
-        else:
-            future_moves = list_moves(
-                move.board, next_piece, move.combo_after, move.b2b_after, level
-            )
-            if future_moves:
-                future = max(
-                    candidate.points + evaluate_board(candidate.board)
-                    for candidate in future_moves
-                )
-            else:
-                future = -10000
-            objective = move.points + 0.8 * future + 0.25 * evaluate_board(move.board)
+    """以有限寬度搜尋目前方塊及已知預覽，最大化預期得分並避免危險堆疊。"""
+    if future_pieces is None:
+        future_pieces = [next_piece] if next_piece is not None else []
+    pieces = [piece] + list(future_pieces[:PREVIEW_COUNT])
 
-        if any(any(line) for line in move.board[:TOP_ROWS_TO_IGNORE]):
-            objective -= 10000
-        move.objective = objective
-        if best is None or move.objective > best.objective:
-            best = move
-    return best
+    # 狀態：(搜尋值、累計分數、盤面、連擊、B2B、當前 Level 內消行數、第一步)
+    states = [(0.0, 0, board, combo, b2b, lines_into_level, None)]
+    for depth, current_piece in enumerate(pieces):
+        expanded = []
+        for _, earned, current_board, current_combo, current_b2b, level_lines, first_move in states:
+            current_level = level + level_lines // LINES_PER_LEVEL
+            candidates = list_moves(
+                current_board,
+                current_piece,
+                current_combo,
+                current_b2b,
+                current_level,
+                start_col_override if depth == 0 else None,
+            )
+            for move in candidates:
+                total_points = earned + move.points
+                objective = total_points + 0.8 * evaluate_board(move.board)
+                if any(any(line) for line in move.board[:TOP_ROWS_TO_IGNORE]):
+                    objective -= 10000
+                first = move if depth == 0 else first_move
+                expanded.append((
+                    objective,
+                    total_points,
+                    move.board,
+                    move.combo_after,
+                    move.b2b_after,
+                    level_lines + move.lines,
+                    first,
+                ))
+
+        if not expanded:
+            return None
+        expanded.sort(key=lambda state: state[0], reverse=True)
+        if depth == len(pieces) - 1:
+            best = expanded[0]
+            best[6].objective = best[0]
+            return best[6]
+        states = expanded[:SEARCH_BEAM_WIDTH]
+
+    return None
 
 
 def position_piece(piece, turns, col, start_col_override=None):
     """旋轉並水平移動，但暫不硬降，讓呼叫端先確認位置。"""
-    for _ in range(turns):
-        pyautogui.press("up")
-        time.sleep(KEY_DELAY)
+    if turns:
+        pyautogui.press("up", presses=turns, interval=KEY_DELAY)
+        time.sleep(ROTATE_SETTLE_DELAY)
     if start_col_override is None:
         start_col = START_COLS[piece][turns]
     else:
@@ -486,18 +567,24 @@ def position_piece(piece, turns, col, start_col_override=None):
             - START_COLS[piece][0]
         )
     distance = col - start_col
-    for _ in range(abs(distance)):
-        pyautogui.press("right" if distance > 0 else "left")
-        time.sleep(KEY_DELAY)
+    if distance:
+        pyautogui.press(
+            "right" if distance > 0 else "left",
+            presses=abs(distance),
+            interval=KEY_DELAY,
+        )
+    time.sleep(INPUT_SETTLE_DELAY)
 
 
 def verify_falling_position(piece, turns, target_col):
     """讀回目前方塊位置；水平偏差時小步修正，錯誤方向則停止。"""
     for _ in range(COLS + 1):
-        active = detect_falling_piece(read_board(pyautogui.screenshot()))
+        active = detect_falling_piece(
+            read_board(grab_game_screen()), expected_piece=piece
+        )
         if active is None:
-            print("硬降前無法辨識目前方塊，為安全起見不送空白鍵。")
-            return False
+            print("硬降前無法辨識目前方塊；仍依規劃送出空白鍵。")
+            return None
         actual_piece, actual_turns, _, actual_col, _ = active
         if actual_piece != piece or actual_turns != turns:
             print(
@@ -525,10 +612,14 @@ def show_board(board):
         print(f"{row:2} " + "".join("#" if cell else "." for cell in line))
 
 
-def check_board(expected):
+def check_board(expected, falling_piece=None):
     """核對試算盤面；暫時不一致時重拍，回傳（是否一致, 最後的畫面盤面）。"""
     for attempt in range(RETRY_COUNT + 1):
-        actual = read_board(pyautogui.screenshot())
+        actual = read_board(grab_game_screen())
+        if falling_piece is not None:
+            active = detect_falling_piece(actual, expected_piece=falling_piece)
+            if active is not None:
+                actual = remove_piece(actual, active[4])
         if actual[TOP_ROWS_TO_IGNORE:] == expected[TOP_ROWS_TO_IGNORE:]:
             if attempt > 0:
                 print(f"重新檢查第 {attempt} 次後，盤面一致，繼續。")
@@ -564,16 +655,16 @@ def countdown():
 def inspect_screen():
     """只觀察，不發出遊戲按鍵。"""
     countdown()
-    image = pyautogui.screenshot()
+    image = grab_game_screen()
     show_board(read_board(image))
-    piece, votes = read_next(image)
-    print(f"NEXT 辨識結果：{piece}；各顏色票數：{votes}")
+    pieces, votes = read_next_pieces(image)
+    print(f"NEXT 辨識結果：{pieces}；各預覽顏色票數：{votes}")
 
 
 def play():
     """從新遊戲目前正在下落的第一塊開始規劃，持續玩到無法安全落塊。"""
     countdown()
-    image = pyautogui.screenshot()
+    image = grab_game_screen()
     visible_board = read_board(image)
     active = detect_initial_piece(visible_board)
     if active is None:
@@ -591,12 +682,16 @@ def play():
         print("盤面已有落地方塊；請從全新的 Level 1 遊戲開始。")
         return
 
-    next_piece, _ = read_next(image)
-    if next_piece is None:
+    future_pieces, _ = read_next_pieces(image)
+    if not future_pieces:
         print("無法辨識 NEXT，請先執行 --check 並確認預覽框座標。")
         return
 
-    print(f"辨識目前方塊 {current}、NEXT {next_piece}；開始兩步規劃。", flush=True)
+    print(
+        f"辨識目前方塊 {current}、NEXT {future_pieces}；"
+        f"開始最多 {len(future_pieces) + 1} 步規劃。",
+        flush=True,
+    )
     combo = 0
     b2b = False
     total_lines = 0
@@ -608,11 +703,12 @@ def play():
         move = choose_move(
             board,
             current,
-            next_piece,
-            combo,
-            b2b,
-            level,
+            combo=combo,
+            b2b=b2b,
+            level=level,
             start_col_override=active_col if first_move else None,
+            future_pieces=future_pieces,
+            lines_into_level=total_lines % LINES_PER_LEVEL,
         )
         if move is None:
             print("沒有可放的位置，停止。")
@@ -635,12 +731,16 @@ def play():
             move.col,
             start_col_override=active_col if first_move else None,
         )
-        if not verify_falling_position(current, move.turns, move.col):
+        verified = verify_falling_position(current, move.turns, move.col)
+        if verified is False:
             print("尚未硬降；請檢查盤面座標、按鍵焦點及 START_COLS。")
             return
+        # 視覺辨識不到時仍硬降；若明確辨識到位置錯誤則在上方停止。
         send_move()
         time.sleep(SETTLE_DELAY)
-        matches, actual = check_board(move.board)
+        matches, actual = check_board(
+            move.board, falling_piece=future_pieces[0]
+        )
         if not matches:
             print("重新檢查後，實際盤面仍與試算不同，停止。請檢查座標、按鍵和等待時間。")
             report_board_difference(move.board, actual)
@@ -659,9 +759,9 @@ def play():
         if new_level > level:
             print(f"已消除 {total_lines} 行；推估升至 Level {new_level}。")
 
-        current = next_piece
-        next_piece, _ = read_next(pyautogui.screenshot())
-        if next_piece is None:
+        current = future_pieces[0]
+        future_pieces, _ = read_next_pieces(grab_game_screen())
+        if not future_pieces:
             print("無法辨識下一塊，停止。")
             return
         first_move = False
@@ -707,10 +807,35 @@ def self_test():
     detected = detect_initial_piece(active)
     assert detected is not None and detected[0] == "T" and detected[1] == 0
 
+    falling = [[0] * COLS for _ in range(ROWS)]
+    for row, col in ((10, 2), (10, 3), (10, 4), (10, 5)):
+        falling[row][col] = 1
+    detected = detect_falling_piece(falling, expected_piece="I")
+    assert detected is not None and detected[:4] == ("I", 0, 10, 2)
+
+    preview_step = round(cell_size() * NEXT_PREVIEW_SPACING_CELLS)
+    preview_image = Image.new(
+        "RGB",
+        (
+            NEXT_BOTTOM_RIGHT[0] + 1,
+            NEXT_BOTTOM_RIGHT[1] + preview_step * (PREVIEW_COUNT - 1) + 1,
+        ),
+    )
+    preview_pixels = preview_image.load()
+    for index, name in enumerate(("I", "T", "O")):
+        for y in range(NEXT_TOP_LEFT[1] + index * preview_step,
+                       NEXT_BOTTOM_RIGHT[1] + index * preview_step):
+            for x in range(NEXT_TOP_LEFT[0], NEXT_BOTTOM_RIGHT[0]):
+                preview_pixels[x, y] = COLORS[name]
+    detected_queue, _ = read_next_pieces(preview_image)
+    assert detected_queue == ["I", "T", "O"]
+
     empty = [[0] * COLS for _ in range(ROWS)]
     for piece in SHAPES:
         move = choose_move(empty, piece, "T")
         assert move is not None and len(move.board) == ROWS
+    move = choose_move(empty, "I", future_pieces=["T", "O", "S"])
+    assert move is not None and len(move.board) == ROWS
 
     tetris_well = [[0] * COLS for _ in range(ROWS)]
     for row in range(ROWS - 4, ROWS):
